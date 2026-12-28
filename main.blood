@@ -246,15 +246,15 @@ priv fn eligible_upstreams(cfg: ServerConfig, model: str) -> Vec<(u64, str, str)
     out
 }
 
-priv fn upstream_request(up: UpstreamCfg, rewritten: str) -> http.ClientRequest {
+priv fn upstream_request(up: UpstreamCfg, rewritten: str, auth: Option<str>) -> http.ClientRequest {
     let url = "${up.base}/v1/chat/completions"
     let req = http.ClientRequest.post(url).with_json_body(rewritten.clone())
-    match up.api_key.clone() {
-        .Some(val) => {
+    let req = match auth {
+        .Some(token) => {
             let fallback_req = req.clone()
-            req = match try req.with_header("Authorization", val.clone()) { .Ok(r) => r, .Err(_) => fallback_req }
+            match try req.with_header("Authorization", token.clone()) { .Ok(r) => r, .Err(_) => fallback_req }
         },
-        .None => (),
+        .None => req,
     }
     req.with_timeout(http.ClientTimeout.streaming())
 }
@@ -279,6 +279,7 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
         }
         let stream = chat.stream ?? false
         let auth = bearer(req)
+        let caller_auth = req.header("authorization")
         let keyopt: Option<str> = .None
         if cfg.keys.len() > 0 {
             match auth {
@@ -306,7 +307,7 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
             let (ui, name, stripped) = first_owned
             let up = cfg.upstreams.get_view(ui) ?? return http.Outcome.Reply(api_error(502, "no_upstream", "no upstream"))
             let rewritten = rewrite_model(text, chat.model.clone(), stripped.clone())
-            let req_up = upstream_request(up, rewritten.clone())
+            let req_up = upstream_request(up, rewritten.clone(), caller_auth.clone())
             let raw = Budget.register_flight(keyopt.clone())
             let flight = http.FlightId.new(raw)
             let _ = name
@@ -320,7 +321,7 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
             let (ui, name, stripped) = row_owned
             let up = cfg.upstreams.get_view(ui) ?? continue
             let rewritten = rewrite_model(text, chat.model.clone(), stripped.clone())
-            let req_up = upstream_request(up, rewritten.clone())
+            let req_up = upstream_request(up, rewritten.clone(), caller_auth.clone())
             let resp = try { http.Client.execute(req_up)? } catch { _ => { continue } }
             if should_fallback(resp.status) {
                 last_err = upstream_response(resp.clone(), name.clone())
