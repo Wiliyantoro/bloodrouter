@@ -2,6 +2,8 @@
 
 LLM gateway/router server in Blood: OpenAI-compatible chat completions with SSE streaming passthrough, multi-upstream config routing, and per-key budget/usage accounting.
 
+Built and tested against Blood 0.0.25. Blood is early pre-alpha with no backward compatibility before 1.0; re-run `blood check` and `blood test` after upgrading before claiming parity.
+
 ## Endpoints
 
 - `GET /health` — liveness
