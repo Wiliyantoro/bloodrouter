@@ -388,14 +388,46 @@ priv fn serve(cfg: ServerConfig) -> u8 needs { http.HostLookup, std.sys.Net, std
     0
 }
 
+pub fn valid_upstream_base(base: str) -> bool {
+    if !base.starts_with("http://") { return false }
+    let raw = std.bytes.of_str(base)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c <= 32u8 || c == 127u8 || c == 92u8 { return false }
+    }
+    let rest = base[7..base.len()].clone()
+    if rest.is_empty() { return false }
+    if rest.contains("@") || rest.contains("?") || rest.contains("#") { return false }
+    let auth_end = std.text.find(rest, "/") ?? rest.len()
+    let authority = rest[0..auth_end].clone()
+    if authority.is_empty() { return false }
+    let colon = std.text.find(authority, ":") ?? authority.len()
+    let host = authority[0..colon].clone()
+    if host != "127.0.0.1" && host != "localhost" { return false }
+    if colon < authority.len() {
+            let port_text = authority[colon + 1..authority.len()].clone()
+            if port_text.is_empty() || port_text.contains(":") { return false }
+            let digits = std.bytes.of_str(port_text)
+            for i in 0..digits.len() {
+                let c = digits[i]
+                if c < 48u8 || c > 57u8 { return false }
+            }
+            let port = std.num.parse_u64(port_text) ?? 0
+            if port == 0 || port > 65535 { return false }
+            true
+    } else {
+        true
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     provide { http.DnsLookup, std.tasks.PoolTasks } {
         provide { http.HostLookup.Cached(300000000000) } {
             let cfg = load_config()
             for up in cfg.upstreams.view_of() {
                 let base = "${up.base}"
-                if !(base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost")) {
-                    std.sys.Stdio.eprintln("bloodrouter: upstream base must be plain HTTP on localhost: $base")
+                if !valid_upstream_base(base) {
+                    std.sys.Stdio.eprintln("bloodrouter: upstream base must be plain HTTP on localhost (http://127.0.0.1[:port] or http://localhost[:port]), got: $base")
                     return 2
                 }
             }
@@ -444,6 +476,25 @@ test "fallback only on transport or gateway-class failures" {
     assert !should_fallback(400)
     assert !should_fallback(500)
     assert !should_fallback(200)
+}
+
+test "upstream base validator rejects spoof userinfo and bad ports" {
+    assert valid_upstream_base("http://127.0.0.1")
+    assert valid_upstream_base("http://localhost")
+    assert valid_upstream_base("http://127.0.0.1:19101")
+    assert valid_upstream_base("http://localhost:8080/v1")
+    assert !valid_upstream_base("https://127.0.0.1")
+    assert !valid_upstream_base("http://127.0.0.1.evil.com")
+    assert !valid_upstream_base("http://localhost.evil.com:8080")
+    assert !valid_upstream_base("http://127.0.0.1@evil.com")
+    assert !valid_upstream_base("http://user@localhost")
+    assert !valid_upstream_base("http://127.0.0.1:99999")
+    assert !valid_upstream_base("http://127.0.0.1:0")
+    assert !valid_upstream_base("http://127.0.0.1:abc")
+    assert !valid_upstream_base("http://0.0.0.0:19101")
+    assert !valid_upstream_base("http://example.com")
+    assert !valid_upstream_base("http://127.0.0.1/x?y=1")
+    assert !valid_upstream_base("http://127.0.0.1/x#f")
 }
 
 test "health models and unknown route answer without a socket" {
