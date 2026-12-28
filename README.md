@@ -32,6 +32,14 @@ The caller's `Authorization` header is forwarded to the upstream, streaming incl
 
 Usage accounting charges `usage.total_tokens` from the upstream reply: the JSON `usage` object for non-streaming, and the stream body for `stream:true`. Budget state lives in memory for the process lifetime.
 
+## Local E2E
+
+```
+python3 mock_upstream.py demo 9099 &
+BLOODROUTER_PORT=8787 BLOODROUTER_CONFIG='{"upstreams":[{"name":"demo","base":"http://127.0.0.1:9099","models":["demo/"]}],"keys":[],"models":["demo/default"]}' ./bloodrouter &
+curl -X POST 127.0.0.1:8787/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"demo/default","messages":[{"role":"user","content":"hi"}],"stream":true}'
+```
+
 ## Test
 
 `blood test` runs the routing, rewrite, fallback, budget, endpoint, validation/auth, and fallback-count tests without sockets where possible.
