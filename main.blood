@@ -1,60 +1,393 @@
 namespace bloodrouter
 
-fn upstreams() -> Vec<str> needs { std.sys.Env } {
-    let cfg = std.sys.Env.var("BLOODROUTER_UPSTREAMS") ?? ""
-    let v = Vec.new<str>()
-    if cfg.len() > 0 {
-        for part in cfg.split(",") {
-            if part.len() > 0 {
-                v.push(part.clone())
+priv const ROUTE_HEALTH: u32 = 0
+priv const ROUTE_MODELS: u32 = 1
+priv const ROUTE_CHAT: u32 = 2
+priv const MAX_BODY_BYTES: u64 = 1048576
+
+@derive(std.Json)
+pub struct UpstreamCfg {
+    pub name: str,
+    pub base: str,
+    pub models: Vec<str>,
+    pub api_key: Option<str>,
+}
+
+@derive(std.Json)
+pub struct KeyCfg {
+    pub id: str,
+    pub budget_tokens: u64,
+}
+
+@derive(std.Json)
+pub struct ServerConfig {
+    pub upstreams: Vec<UpstreamCfg>,
+    pub keys: Vec<KeyCfg>,
+    pub models: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ChatReq {
+    pub model: str,
+    pub stream: Option<bool>,
+}
+
+@derive(std.Json)
+pub struct Usage {
+    pub total_tokens: u64,
+}
+
+@derive(std.Json)
+pub struct ErrorBody {
+    pub message: str,
+    pub type: str,
+    pub code: str,
+}
+
+@derive(std.Json)
+pub struct ErrorEnvelope {
+    pub error: ErrorBody,
+}
+
+priv fn api_error(status: u16, code: str, message: str) -> http.Response {
+    http.Response.json(status, ErrorEnvelope { error: ErrorBody { message: message.clone(), type: "bloodrouter_error", code: code.clone() } })
+}
+
+priv fn should_fallback(status: u16) -> bool {
+    status == 502 || status == 503 || status == 504
+}
+
+priv fn bearer(req: http.Request) -> Option<str> {
+    match req.header("Authorization") {
+        .Some(v) => if v.starts_with("Bearer ") { .Some(v[7..v.len()].clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv struct BudgetState {
+    keys: Vec<KeyCfg>,
+    used: Vec<u64>,
+    flights: Vec<Option<str>>,
+    bodies: Vec<Vec<u8>>,
+}
+
+pub shareable service Budget {
+    fn index(key: str) -> Option<u64>;
+    fn used(i: u64) -> u64;
+    fn cap(i: u64) -> u64;
+    fn spend(i: u64, tokens: u64);
+    fn register_flight(key: Option<str>) -> u64;
+    fn flight_key(raw: u64) -> Option<str>;
+    fn append_flight(raw: u64, chunk: [u8]);
+    fn flight_body(raw: u64) -> Vec<u8>;
+}
+
+pub layer Budget.Memory(move sh: std.sync.Shared<std.sync.Mutex<BudgetState>>): Budget {
+    fn index(key: str) -> Option<u64> {
+        std.sync.Shared.with_mutex<BudgetState, Option<u64>>(sh) { mut r => key_index(mut r, key) }
+    }
+    fn used(i: u64) -> u64 {
+        std.sync.Shared.with_mutex<BudgetState, u64>(sh) { mut r => used_of(mut r, i) }
+    }
+    fn cap(i: u64) -> u64 {
+        std.sync.Shared.with_mutex<BudgetState, u64>(sh) { mut r => if i < r.keys.len() { r.keys[i].budget_tokens } else { 0u64 } }
+    }
+    fn spend(i: u64, tokens: u64) {
+        std.sync.Shared.with_mutex<BudgetState, ()>(sh) { mut r =>
+            while r.used.len() <= i { r.used.push(0u64) }
+            r.used[i] += tokens
+        }
+    }
+    fn register_flight(key: Option<str>) -> u64 {
+        std.sync.Shared.with_mutex<BudgetState, u64>(sh) { mut r => { r.flights.push(key.clone()); r.bodies.push([]); r.flights.len() - 1u64 } }
+    }
+    fn flight_key(raw: u64) -> Option<str> {
+        std.sync.Shared.with_mutex<BudgetState, Option<str>>(sh) { mut r => if raw < r.flights.len() { r.flights[raw].clone() } else { .None } }
+    }
+    fn append_flight(raw: u64, chunk: [u8]) {
+        std.sync.Shared.with_mutex<BudgetState, ()>(sh) { mut r => {
+            while r.bodies.len() <= raw { r.bodies.push([]) }
+            r.bodies[raw].push_bytes(chunk)
+        } }
+    }
+    fn flight_body(raw: u64) -> Vec<u8> {
+        std.sync.Shared.with_mutex<BudgetState, Vec<u8>>(sh) { mut r => if raw < r.bodies.len() { r.bodies[raw].clone() } else { [] } }
+    }
+}
+
+priv fn key_index(mut st: BudgetState, key: str) -> Option<u64> {
+    for i in 0..st.keys.len() {
+        if st.keys[i].id == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn used_of(mut st: BudgetState, i: u64) -> u64 {
+    if i < st.used.len() { st.used[i] } else { 0u64 }
+}
+
+priv fn scan_usage_tokens(text: str) -> u64 {
+    let needle = "\"usage\":"
+    let at = std.text.find(text, needle) ?? return 0u64
+    let open = std.text.find_from(text, "{", at) ?? return 0u64
+    let close = std.text.find_from(text, "}", open) ?? return 0u64
+    let frag = text[open..close + 1].clone()
+    let u = std.json.decode<Usage>(frag) catch { _ => return 0u64 }
+    u.total_tokens
+}
+
+@derive(std.Json)
+priv struct ModelEntry {
+    id: str,
+    object: str,
+    owned_by: str,
+}
+
+@derive(std.Json)
+priv struct ModelList {
+    object: str,
+    data: Vec<ModelEntry>,
+}
+
+priv layer Exchange.Gw(move cfg: ServerConfig): http.Exchange needs { Budget } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/health", ROUTE_HEALTH, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/v1/models", ROUTE_MODELS, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Worker { max_bytes: Option.Some(MAX_BODY_BYTES) })?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ROUTE_HEALTH {
+            http.Outcome.Reply(http.Response.text(200u16, "ok"))
+        } else if meta.route_id == ROUTE_MODELS {
+            let entries = Vec.new<ModelEntry>()
+            for id in cfg.models.view_of() {
+                entries.push(ModelEntry { id: id.clone(), object: "model", owned_by: "bloodrouter" })
+            }
+            let list = ModelList { object: "list", data: entries }
+            http.Outcome.Reply(http.Response.json(200u16, list))
+        } else {
+            http.Outcome.Reply(http.Response.status(404u16))
+        }
+    }
+
+    fn pipe_chunk(_meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        let raw = http.FlightId.raw(flight)
+        Budget.append_flight(raw, chunk)
+        if chunk.len() > 0u64 {
+            out.push_bytes(chunk)
+        }
+        if done {
+            let key = Budget.flight_key(raw)
+            match key {
+                .Some(id) => {
+                    let body = Budget.flight_body(raw)
+                    let text = std.text.from_utf8(body.clone()) catch { _ => "" }
+                    let tokens = scan_usage_tokens(text)
+                    if tokens > 0u64 {
+                        let i = Budget.index(id)
+                        match i { .Some(n) => Budget.spend(n, tokens), .None => () }
+                    }
+                },
+                .None => (),
+            }
+            http.PullStep.Done
+        } else {
+            http.PullStep.More
+        }
+    }
+}
+
+priv fn rewrite_model(body: str, orig: str, new: str) -> str {
+    try {
+        let bytes = std.bytes.of_str(body)
+        let cursor = std.json.Cursor.new(bytes.view_of())
+        let out = std.bytes.Bytes.new()
+        out.push_str("{")
+        let first = true
+        while true {
+            let field = cursor.next_field()?
+            if field is .None { break }
+            let f = field ?? break
+            if !first { out.push_str(",") }
+            first = false
+            out.push_str("\"")
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            if (std.text.from_utf8_slice(f.key_raw) ?? "") == "model" {
+                out.push_str(std.json.encode(new))
+                f.value.skip_value()?
+            } else {
+                out.push_bytes(f.value.raw()?)
             }
         }
-    } else {
-        v.push("http://127.0.0.1:11434/v1".clone())
-        v.push("http://127.0.0.1:11435/v1".clone())
+        out.push_str("}")
+        out.to_str()?
+    } catch {
+        std.json.Bad { .. } => body.clone(),
+        std.Malformed { .. } => body.clone(),
     }
-    v
 }
 
-@derive(std.Json)
-pub struct Msg {
-    pub content: str,
+priv fn eligible_upstreams(cfg: ServerConfig, model: str) -> Vec<(u64, str, str)> {
+    let out = Vec.new<(u64, str, str)>()
+    for ui in 0..cfg.upstreams.len() {
+        let up = cfg.upstreams.get_view(ui) ?? continue
+        for p in up.models.view_of() {
+            if model.starts_with(p) {
+                let stripped = model[p.len()..model.len()].clone()
+                out.push((ui, up.name.clone(), stripped))
+                break
+            }
+        }
+    }
+    out
 }
 
-@derive(std.Json)
-pub struct Choice {
-    pub message: Msg,
+priv fn upstream_request(up: UpstreamCfg, rewritten: str) -> http.ClientRequest {
+    let url = "${up.base}/v1/chat/completions"
+    let req = http.ClientRequest.post(url).with_json_body(rewritten.clone())
+    match up.api_key.clone() {
+        .Some(val) => {
+            let fallback_req = req.clone()
+            req = match try req.with_header("Authorization", val.clone()) { .Ok(r) => r, .Err(_) => fallback_req }
+        },
+        .None => (),
+    }
+    req.with_timeout(http.ClientTimeout.streaming())
 }
 
-@derive(std.Json)
-pub struct Resp {
-    pub choices: Vec<Choice>,
+priv fn upstream_response(resp: http.ClientResponse, name: str) -> http.Response {
+    let ct = resp.header("content-type") ?? "application/json"
+    let out = http.Response.bytes(resp.status, resp.body.clone()).with_content_type(ct)
+    out = out.with_header("X-Bloodrouter-Upstream", name.clone())
+    out
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        let pvo = args.get_view(1)
-        let prompt = if pvo is .Some(v) { "${v}" } else { "hello" }
-        let body_in = "{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"${prompt}\"}]}"
-        provide { std.tasks.PoolTasks, http.DnsLookup, http.HostLookup.Cached(300000000000), http.Client.Reactor(http.ClientReactorConfig.with_allow_private_ips(http.ClientReactorConfig.with_allow_http(http.ClientReactorConfig.default(), true), true)) } { for base in upstreams() {
-            let url = "${base}/chat/completions"
-            let cres = http.Client.post(url, http.ClientBody.Json(body_in.clone()), http.RequestOptions { bearer: std.sys.Env.var("BLOODROUTER_BEARER") }) catch { _ => { continue } }
-            if !cres.is_ok() {
+priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { Budget, http.Client } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let bytes = req.body_bytes()
+        if bytes.len() > MAX_BODY_BYTES {
+            return http.Outcome.Reply(api_error(413, "body_too_large", "request body exceeds 1 MiB"))
+        }
+        let text = std.text.from_utf8_slice(bytes) ?? ""
+        let chat = std.json.decode<ChatReq>(text) catch { _ => return http.Outcome.Reply(api_error(400, "invalid_request", "body must be JSON with a model field")) }
+        let stream = chat.stream ?? false
+        let auth = bearer(req)
+        let keyopt: Option<str> = .None
+        if cfg.keys.len() > 0 {
+            match auth {
+                .None => return http.Outcome.Reply(api_error(401, "unauthorized", "Bearer key required")),
+                .Some(k) => {
+                    let i = Budget.index(k) ?? return http.Outcome.Reply(api_error(401, "unknown_key", "unknown key"))
+                    let used = Budget.used(i)
+                    let cap = Budget.cap(i)
+                    if used >= cap {
+                        return http.Outcome.Reply(api_error(429, "budget_exhausted", "key budget exhausted"))
+                    }
+                    keyopt = .Some(k.clone())
+                },
+            }
+        } else {
+            keyopt = .None
+        }
+        let eligible = eligible_upstreams(cfg, chat.model.clone())
+        if eligible.len() == 0 {
+            return http.Outcome.Reply(api_error(400, "unknown_model", "model matches no configured upstream"))
+        }
+        if stream {
+            let first = eligible.get(0) ?? return http.Outcome.Reply(api_error(502, "no_upstream", "no upstream"))
+            let first_owned = first.clone()
+            let (ui, name, stripped) = first_owned
+            let up = cfg.upstreams.get_view(ui) ?? return http.Outcome.Reply(api_error(502, "no_upstream", "no upstream"))
+            let rewritten = rewrite_model(text, chat.model.clone(), stripped.clone())
+            let req_up = upstream_request(up, rewritten.clone())
+            let raw = Budget.register_flight(keyopt.clone())
+            let flight = http.FlightId.new(raw)
+            let _ = name
+            return http.Outcome.Pipe { upstream: req_up, flight: move flight }
+        }
+        let last_err = api_error(502, "upstream_unavailable", "no upstream answered")
+        let chosen: Option<(http.ClientResponse, str)> = .None
+        for idx in 0..eligible.len() {
+            let row = eligible.get(idx) ?? continue
+            let row_owned = row.clone()
+            let (ui, name, stripped) = row_owned
+            let up = cfg.upstreams.get_view(ui) ?? continue
+            let rewritten = rewrite_model(text, chat.model.clone(), stripped.clone())
+            let req_up = upstream_request(up, rewritten.clone())
+            let resp = try { http.Client.execute(req_up)? } catch { _ => { continue } }
+            if should_fallback(resp.status) {
+                last_err = upstream_response(resp.clone(), name.clone())
                 continue
             }
-            let text = std.text.from_utf8(cres.body.clone()) catch { _ => { continue } }
-            let r = std.json.decode<Resp>(text) catch { _ => { continue } }
-            if r.choices.len() > 0 {
-                let c0 = r.choices.get_view(0) ?? Choice { message: Msg { content: "" } }
-                let content = c0.message.content.clone()
-                std.sys.Stdio.write_out(content)?
-                std.sys.Stdio.write_out("\n")?
-                return 0
-            }
+            chosen = .Some((resp, name.clone()))
+            break
         }
+        match chosen {
+            .Some((resp, name)) => {
+                let out_resp = upstream_response(resp.clone(), name.clone())
+                let body_text = std.text.from_utf8(resp.body.clone()) catch { _ => "" }
+                let tokens = scan_usage_tokens(body_text)
+                if tokens > 0u64 {
+                    match keyopt.clone() {
+                        .Some(k) => { let i = Budget.index(k) ?? 999999u64; if i < 999999u64 { Budget.spend(i, tokens) } },
+                        .None => (),
+                    }
+                }
+                http.Outcome.Reply(out_resp)
+            },
+            .None => http.Outcome.Reply(last_err),
         }
-        std.sys.Stdio.write_out("all upstreams failed\n")?
-        1
     }
 }
+
+priv fn load_config() -> ServerConfig needs { std.sys.Env } {
+    let raw = std.sys.Env.var("BLOODROUTER_CONFIG") ?? "{}"
+    let cfg = std.json.decode<ServerConfig>(raw) catch { _ => ServerConfig { upstreams: [], keys: [], models: [] } }
+    cfg
+}
+
+priv fn serve(cfg: ServerConfig) -> u8 needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let port_text = std.sys.Env.var("BLOODROUTER_PORT") ?? "8787"
+    let port = std.num.parse_u64(port_text) ?? 8787
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 64 }, workers: 2 }) catch { err => fail err }
+    defer pool.release()
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: port.to_u16(), max_conns: 64 }) catch { err => fail err }
+    defer handle.release()
+    let pipe = http.PipeConfig { client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true), max_in_flight: 64 }
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: cfg.keys.clone(), used: [], flights: [], bodies: [] })
+    let fault: str = provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), http.SseHub.None, Budget.Memory(move sh), WorkerHandler.Gw(cfg.clone()) } {
+        scope {
+            let workers = fork { pool.run() }
+            defer pool.close()
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { Exchange.Gw(cfg.clone()), http.Ticker.None, http.PipeLane.Live(pipe) } {
+                    try {
+                        srv.run()?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => "$kind",
+                        _ => "two routes conflict",
+                    }
+                }
+            }
+            pool.close()
+            workers.join_ok()
+            ended
+        }
+    }
+    if fault.len() > 0 { fail std.sys.io(.Invalid, fault) }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } fails { std.sys.IoError } {
+    provide { http.DnsLookup, std.tasks.PoolTasks } {
+        provide { http.HostLookup.Cached(300000000000) } {
+            let cfg = load_config()
+            try { serve(cfg)?; 0 } catch { std.sys.IoError { .. } => 2, _ => 2 }
+        }
+    }
+}
+
+

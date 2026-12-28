@@ -1,9 +1,30 @@
 # bloodrouter
-LLM gateway/router in Blood: fallback across OpenAI-compatible chat completions upstreams.
 
-Usage:
-- `blood build` then `./bloodrouter "your prompt"`.
-- Upstreams: comma list in `BLOODROUTER_UPSTREAMS` (each base URL ending in `/v1`), default two local Ollama endpoints.
-- Bearer: `BLOODROUTER_BEARER` sent as `Authorization: Bearer <token>`.
-- On 5xx/4xx/connection failure the router tries the next upstream; the first 2xx reply with a `choices[0].message.content` is printed.
+LLM gateway/router server in Blood: OpenAI-compatible chat completions with SSE streaming passthrough, multi-upstream config routing, and per-key budget/usage accounting.
+
+## Endpoints
+
+- `GET /health` — liveness
+- `GET /v1/models` — configured model list
+- `POST /v1/chat/completions` — OpenAI-compatible chat completions; `stream:true` returns SSE passthrough, `stream:false` returns the upstream JSON
+
+## Run it
+
+Install Blood first, then:
+
+```
+export PATH="$HOME/.blood/bin:$PATH"
+blood build
+BLOODROUTER_PORT=8787 BLOODROUTER_CONFIG='{"upstreams":[{"name":"demo","base":"http://127.0.0.1:9099","models":["demo/"],"api_key":null}],"keys":[{"id":"demo-key","budget_tokens":1000}],"models":["demo/default"]}' ./bloodrouter
+```
+
+Configuration is one JSON document in `BLOODROUTER_CONFIG`:
+
+- `upstreams`: list of `{name, base, models, api_key}`. A request whose `model` starts with an entry in `models` is routed to that upstream; the prefix is stripped before forwarding.
+- `keys`: list of `{id, budget_tokens}` Bearer keys. A key at or over its budget gets `429 budget_exhausted` before any upstream call.
+- `models`: static model list for `GET /v1/models`.
+
+Non-streaming falls back to the next matching upstream on transport failure or `502`/`503`/`504`. Streaming splices the first matching upstream's SSE response; `X-Bloodrouter-Upstream` names the answering upstream.
+
+Usage accounting charges `usage.total_tokens` from the upstream reply: the JSON `usage` object for non-streaming, and the stream body for `stream:true`. Budget state lives in memory for the process lifetime.
 
