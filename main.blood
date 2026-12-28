@@ -427,7 +427,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.sys.Stdio } fails { s
             for up in cfg.upstreams.view_of() {
                 let base = "${up.base}"
                 if !valid_upstream_base(base) {
-                    std.sys.Stdio.eprintln("bloodrouter: upstream base must be plain HTTP on localhost (http://127.0.0.1[:port] or http://localhost[:port]), got: $base")
+                    std.sys.Stdio.eprintln("bloodrouter: upstream ${up.name} base must be plain HTTP on localhost (http://127.0.0.1[:port] or http://localhost[:port]), got: $base")
                     return 2
                 }
             }
