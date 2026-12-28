@@ -30,7 +30,7 @@ Non-streaming falls back to the next matching upstream on transport failure or `
 
 The caller's `Authorization` header is forwarded to the upstream, streaming included. Upstreams are plain HTTP on localhost; bloodrouter does not hold provider API keys — keys stay in the local router behind it.
 
-Usage accounting charges `usage.total_tokens` from the upstream reply: the JSON `usage` object for non-streaming, and the stream body for `stream:true`. Budget state lives in memory for the process lifetime.
+Usage accounting charges `usage.total_tokens` from the upstream reply: the JSON `usage` object for non-streaming, and the stream body for `stream:true`. Per-key usage persists to the JSON file in `BLOODROUTER_BUDGET_FILE` (default `bloodrouter-budget.json`); writes are atomic (temp file plus rename via `std.sys.Fs.write_durable`). The file stores only a SHA-256 hash of the key id and its used tokens, never the raw key, and usage is reloaded at startup so a spent cap stays spent across restarts. Honest limit: this is a single-process file, not a database; concurrent bloodrouter processes are not supported.
 
 ## Local E2E
 
