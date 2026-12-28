@@ -1,0 +1,45 @@
+name: bloodrouter-ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  blood-check-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out bloodrouter
+        uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Download Blood 0.0.25 release
+        run: |
+          curl -L --retry 3 -o blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+
+      - name: Verify Blood release SHA-256
+        run: |
+          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  blood.tar.gz" | sha256sum --check -
+
+      - name: Extract Blood toolchain
+        run: |
+          mkdir -p blood-home
+          tar xzf blood.tar.gz -C blood-home
+
+      - name: Run Blood check and test
+        run: |
+          export PATH="$PWD/blood-home:$PATH"
+          blood check
+          blood test
