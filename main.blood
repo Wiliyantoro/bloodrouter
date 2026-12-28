@@ -355,9 +355,21 @@ priv fn load_config() -> ServerConfig needs { std.sys.Env } {
     cfg
 }
 
-priv fn serve(cfg: ServerConfig) -> u8 needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+priv fn parse_port(text: str) -> Option<u64> {
+    let p = std.num.parse_u64(text) ?? return .None
+    if p >= 1u64 && p <= 65535u64 { .Some(p) } else { .None }
+}
+
+priv fn serve(cfg: ServerConfig) -> u8 needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let port_text = std.sys.Env.var("BLOODROUTER_PORT") ?? "8787"
-    let port = std.num.parse_u64(port_text) ?? 8787
+    let port_parsed = parse_port(port_text)
+    let port = match port_parsed {
+        .Some(p) => p,
+        _ => {
+            std.sys.Stdio.eprintln("bloodrouter: BLOODROUTER_PORT must be 1-65535, got: $port_text")
+            return 2
+        },
+    }
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 64 }, workers: 2 }) catch { err => fail err }
     defer pool.release()
     let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: port.to_u16(), max_conns: 64 }) catch { err => fail err }
@@ -427,11 +439,11 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.sys.Stdio } fails { s
             for up in cfg.upstreams.view_of() {
                 let base = "${up.base}"
                 if !valid_upstream_base(base) {
-                    std.sys.Stdio.eprintln("bloodrouter: upstream ${up.name} base must be plain HTTP on localhost (http://127.0.0.1[:port] or http://localhost[:port]), got: $base")
+                    std.sys.Stdio.eprintln("bloodrouter: upstream ${up.name} base must be plain HTTP on localhost (http://127.0.0.1[:port][/path] or http://localhost[:port][/path]), got: $base")
                     return 2
                 }
             }
-            try { serve(cfg)?; 0 } catch { std.sys.IoError { .. } => 2, _ => 2 }
+            try { let code = serve(cfg)?; code } catch { std.sys.IoError { .. } => 2, _ => 2 }
         }
     }
 }
@@ -495,6 +507,16 @@ test "upstream base validator rejects spoof userinfo and bad ports" {
     assert !valid_upstream_base("http://example.com")
     assert !valid_upstream_base("http://127.0.0.1/x?y=1")
     assert !valid_upstream_base("http://127.0.0.1/x#f")
+}
+
+test "parse_port accepts valid range and rejects invalid" {
+    assert parse_port("8787") is .Some(8787u64)
+    assert parse_port("1") is .Some(1u64)
+    assert parse_port("65535") is .Some(65535u64)
+    assert parse_port("0") is .None
+    assert parse_port("65536") is .None
+    assert parse_port("abc") is .None
+    assert parse_port("") is .None
 }
 
 test "health models and unknown route answer without a socket" {
