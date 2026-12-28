@@ -15,12 +15,12 @@ Install Blood first, then:
 ```
 export PATH="$HOME/.blood/bin:$PATH"
 blood build
-BLOODROUTER_PORT=8787 BLOODROUTER_CONFIG='{"upstreams":[{"name":"demo","base":"http://127.0.0.1:9099","models":["demo/"],"api_key":null}],"keys":[{"id":"demo-key","budget_tokens":1000}],"models":["demo/default"]}' ./bloodrouter
+BLOODROUTER_PORT=8787 BLOODROUTER_CONFIG='{"upstreams":[{"name":"demo","base":"http://127.0.0.1:9099","models":["demo/"]}],"keys":[{"id":"demo-key","budget_tokens":1000}],"models":["demo/default"]}' ./bloodrouter
 ```
 
 Configuration is one JSON document in `BLOODROUTER_CONFIG`:
 
-- `upstreams`: list of `{name, base, models, api_key}`. A request whose `model` starts with an entry in `models` is routed to that upstream; the prefix is stripped before forwarding.
+- `upstreams`: list of `{name, base, models}`. A request whose `model` starts with an entry in `models` is routed to that upstream; the prefix is stripped before forwarding.
 - `keys`: list of `{id, budget_tokens}` Bearer keys. A key at or over its budget gets `429 budget_exhausted` before any upstream call.
 - `models`: static model list for `GET /v1/models`.
 
