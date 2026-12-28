@@ -35,21 +35,16 @@ jobs:
 
       - name: Extract Blood toolchain
         run: |
-          mkdir -p blood-home
-          tar xzf blood.tar.gz -C blood-home
+          mkdir -p /tmp/blood-home
+          tar xzf blood.tar.gz -C /tmp/blood-home
 
       - name: Fetch Blood package provenance
         run: |
-          export PATH="$PWD/blood-home:$PATH"
+          export PATH="/tmp/blood-home:$PATH"
           blood pkg fetch
 
       - name: Run Blood check and test
         run: |
-          export PATH="$PWD/blood-home:$PATH"
-          set +e
-          blood check > /tmp/blood-ci.log 2>&1
-          check_status=$?
-          blood test >> /tmp/blood-ci.log 2>&1
-          test_status=$?
-          head -30 /tmp/blood-ci.log | while IFS= read -r line; do echo "::error::$line"; done
-          exit $((check_status != 0 ? check_status : test_status))
+          export PATH="/tmp/blood-home:$PATH"
+          blood check
+          blood test
