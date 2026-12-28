@@ -206,8 +206,10 @@ priv layer Exchange.Gw(move cfg: ServerConfig): http.Exchange needs { Budget, ht
         if meta.route_id == ROUTE_HEALTH {
             http.Outcome.Reply(http.Response.text(200u16, "ok"))
         } else if meta.route_id == ROUTE_MODELS {
+            let ids = cfg.models.clone()
+            if ids.len() == 0 { ids.push("default") }
             let entries = Vec.new<ModelEntry>()
-            for id in cfg.models.view_of() {
+            for id in ids.view_of() {
                 entries.push(ModelEntry { id: id.clone(), object: "model", owned_by: "bloodrouter" })
             }
             let list = ModelList { object: "list", data: entries }
@@ -578,6 +580,18 @@ test "health models and unknown route answer without a socket" {
         assert body.contains("demo/default")
         let n = http.call_exchange(http.TestReq.get("/nope"))
         assert n.status == 404u16
+    }
+}
+
+test "empty models fall back to default in /v1/models" {
+    let cfg = ServerConfig { upstreams: [], keys: [], models: [] }
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [], used: [], flights: [], bodies: [], file_path: "" })
+    provide { Exchange.Gw(cfg.clone()), WorkerHandler.Gw(cfg.clone()), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.SystemFs, Budget.Memory(move sh) } {
+        let m = http.call_exchange(http.TestReq.get("/v1/models"))
+        assert m.status == 200u16
+        let body = std.text.from_utf8_slice(m.body.view_of()) ?? ""
+        assert body.contains("\"id\":\"default\"")
+        assert body.contains("\"owned_by\":\"bloodrouter\"")
     }
 }
 
