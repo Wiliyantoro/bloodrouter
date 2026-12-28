@@ -44,3 +44,7 @@ curl -X POST 127.0.0.1:8787/v1/chat/completions -H 'Content-Type: application/js
 
 `blood test` runs the routing, rewrite, fallback, budget, endpoint, validation/auth, and fallback-count tests without sockets where possible.
 
+## License
+
+MIT — see [LICENSE](LICENSE).
+
