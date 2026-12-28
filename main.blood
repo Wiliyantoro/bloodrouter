@@ -153,7 +153,9 @@ priv layer Exchange.Gw(move cfg: ServerConfig): http.Exchange needs { Budget, ht
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Get, "/health", ROUTE_HEALTH, http.BodyPlan.Discard)?
         b.add_with_plan(http.Method.Get, "/v1/models", ROUTE_MODELS, http.BodyPlan.Discard)?
-        b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Buffer { max_bytes: Option.Some(MAX_BODY_BYTES) })?
+        // Buffer plan allows up to 8 MiB so the worker's own 1 MiB check can
+        // answer with the OpenAI error shape instead of a plain framework 413.
+        b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Buffer { max_bytes: Option.Some(8388608) })?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -497,6 +499,8 @@ test "chat validation and auth answer without a socket" {
         let big_req = http.TestReq.post("/v1/chat/completions").body_bytes(big.view_of())
         let big_res = http.call_exchange(big_req)
         assert big_res.status == 413u16
+        let big_body = std.text.from_utf8_slice(big_res.body.view_of()) ?? ""
+        assert big_body.contains("body_too_large")
     }
 }
 
