@@ -1,0 +1,60 @@
+namespace bloodrouter
+
+fn upstreams() -> Vec<str> needs { std.sys.Env } {
+    let cfg = std.sys.Env.var("BLOODROUTER_UPSTREAMS") ?? ""
+    let v = Vec.new<str>()
+    if cfg.len() > 0 {
+        for part in cfg.split(",") {
+            if part.len() > 0 {
+                v.push(part.clone())
+            }
+        }
+    } else {
+        v.push("http://127.0.0.1:11434/v1".clone())
+        v.push("http://127.0.0.1:11435/v1".clone())
+    }
+    v
+}
+
+@derive(std.Json)
+pub struct Msg {
+    pub content: str,
+}
+
+@derive(std.Json)
+pub struct Choice {
+    pub message: Msg,
+}
+
+@derive(std.Json)
+pub struct Resp {
+    pub choices: Vec<Choice>,
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let pvo = args.get_view(1)
+        let prompt = if pvo is .Some(v) { "${v}" } else { "hello" }
+        let body_in = "{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"${prompt}\"}]}"
+        provide { std.tasks.PoolTasks, http.DnsLookup, http.HostLookup.Cached(300000000000), http.Client.Reactor(http.ClientReactorConfig.with_allow_private_ips(http.ClientReactorConfig.with_allow_http(http.ClientReactorConfig.default(), true), true)) } { for base in upstreams() {
+            let url = "${base}/chat/completions"
+            let cres = http.Client.post(url, http.ClientBody.Json(body_in.clone()), http.RequestOptions { bearer: std.sys.Env.var("BLOODROUTER_BEARER") }) catch { _ => { continue } }
+            if !cres.is_ok() {
+                continue
+            }
+            let text = std.text.from_utf8(cres.body.clone()) catch { _ => { continue } }
+            let r = std.json.decode<Resp>(text) catch { _ => { continue } }
+            if r.choices.len() > 0 {
+                let c0 = r.choices.get_view(0) ?? Choice { message: Msg { content: "" } }
+                let content = c0.message.content.clone()
+                std.sys.Stdio.write_out(content)?
+                std.sys.Stdio.write_out("\n")?
+                return 0
+            }
+        }
+        }
+        std.sys.Stdio.write_out("all upstreams failed\n")?
+        1
+    }
+}
