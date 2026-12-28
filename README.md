@@ -26,7 +26,7 @@ Configuration is one JSON document in `BLOODROUTER_CONFIG`:
 - `keys`: list of `{id, budget_tokens}` Bearer keys. A key at or over its budget gets `429 budget_exhausted` before any upstream call.
 - `models`: static model list for `GET /v1/models`.
 
-Non-streaming falls back to the next matching upstream on transport failure or `502`/`503`/`504`. Streaming splices the first matching upstream's SSE response; `X-Bloodrouter-Upstream` names the answering upstream.
+Non-streaming falls back to the next matching upstream on transport failure or `502`/`503`/`504`. Streaming splices the first matching upstream's SSE response. `X-Bloodrouter-Upstream` names the answering upstream in non-streaming replies only; piped SSE does not carry that header.
 
 The caller's `Authorization` header is forwarded to the upstream, streaming included. Upstreams are plain HTTP on localhost; bloodrouter does not hold provider API keys — keys stay in the local router behind it.
 
