@@ -32,6 +32,15 @@ The caller's `Authorization` header is forwarded to the upstream, streaming incl
 
 Usage accounting charges `usage.total_tokens` from the upstream reply: the JSON `usage` object for non-streaming, and the stream body for `stream:true`. Budget state lives in memory for the process lifetime.
 
+## Concurrent streaming smoke test
+
+Measured against a local slow mock (10 SSE chunks, 100 ms apart, threaded HTTP server) with default worker config. All streams carried SSE to `[DONE]`; no errors or timeouts:
+
+- 20 concurrent `stream:true`: 20/20 success; client-side latency min 1.002 s, median 1.004 s, max 1.008 s.
+- 50 concurrent `stream:true`: 50/50 success; latency min 1.002 s, median 1.006 s, max 2.073 s.
+
+These numbers are one run each, client-threaded; treat them as a smoke test, not a load benchmark.
+
 ## Local E2E
 
 ```
