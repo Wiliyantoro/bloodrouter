@@ -28,3 +28,7 @@ Non-streaming falls back to the next matching upstream on transport failure or `
 
 Usage accounting charges `usage.total_tokens` from the upstream reply: the JSON `usage` object for non-streaming, and the stream body for `stream:true`. Budget state lives in memory for the process lifetime.
 
+## Test
+
+`blood test` runs the routing, rewrite, fallback, budget, endpoint, validation/auth, and fallback-count tests without sockets where possible.
+

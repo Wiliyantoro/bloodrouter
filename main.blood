@@ -149,14 +149,14 @@ priv struct ModelList {
     data: Vec<ModelEntry>,
 }
 
-priv layer Exchange.Gw(move cfg: ServerConfig): http.Exchange needs { Budget } {
+priv layer Exchange.Gw(move cfg: ServerConfig): http.Exchange needs { Budget, http.WorkerHandler } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Get, "/health", ROUTE_HEALTH, http.BodyPlan.Discard)?
         b.add_with_plan(http.Method.Get, "/v1/models", ROUTE_MODELS, http.BodyPlan.Discard)?
-        b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Worker { max_bytes: Option.Some(MAX_BODY_BYTES) })?
+        b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Buffer { max_bytes: Option.Some(MAX_BODY_BYTES) })?
     }
 
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == ROUTE_HEALTH {
             http.Outcome.Reply(http.Response.text(200u16, "ok"))
         } else if meta.route_id == ROUTE_MODELS {
@@ -166,6 +166,8 @@ priv layer Exchange.Gw(move cfg: ServerConfig): http.Exchange needs { Budget } {
             }
             let list = ModelList { object: "list", data: entries }
             http.Outcome.Reply(http.Response.json(200u16, list))
+        } else if meta.route_id == ROUTE_CHAT {
+            http.WorkerHandler.handle(meta, mut req, body)
         } else {
             http.Outcome.Reply(http.Response.status(404u16))
         }
@@ -272,6 +274,9 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
         }
         let text = std.text.from_utf8_slice(bytes) ?? ""
         let chat = std.json.decode<ChatReq>(text) catch { _ => return http.Outcome.Reply(api_error(400, "invalid_request", "body must be JSON with a model field")) }
+        if chat.model.is_empty() {
+            return http.Outcome.Reply(api_error(400, "invalid_model", "model must not be empty"))
+        }
         let stream = chat.stream ?? false
         let auth = bearer(req)
         let keyopt: Option<str> = .None
@@ -389,5 +394,138 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } fails { std.sys.IoError 
         }
     }
 }
+
+test "routing selects matching upstreams and strips prefix" {
+    let cfg = ServerConfig {
+        upstreams: [
+            UpstreamCfg { name: "a", base: "http://127.0.0.1:1", models: ["a/"], api_key: .None },
+            UpstreamCfg { name: "b", base: "http://127.0.0.1:2", models: ["b/"], api_key: .None },
+        ],
+        keys: [],
+        models: [],
+    }
+    let rows = eligible_upstreams(cfg, "a/gpt")
+    assert rows.len() == 1
+    if rows.get_view(0) is .Some(row) {
+        let ui = row.0
+        let name = "${row.1}"
+        let stripped = "${row.2}"
+        assert ui == 0u64
+        assert name == "a"
+        assert stripped == "gpt"
+    } else {
+        assert false
+    }
+    assert eligible_upstreams(cfg, "b/claude").len() == 1
+    assert eligible_upstreams(cfg, "other").len() == 0
+}
+
+test "rewrite strips routing prefix and preserves other fields" {
+    let body = "{\"model\":\"a/gpt-x\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.5}"
+    let out = rewrite_model(body, "a/gpt-x", "gpt-x")
+    assert out.contains("\"model\":\"gpt-x\"")
+    assert out.contains("\"temperature\":0.5")
+    assert out.contains("hi")
+}
+
+test "fallback only on transport or gateway-class failures" {
+    assert should_fallback(502)
+    assert should_fallback(503)
+    assert should_fallback(504)
+    assert !should_fallback(400)
+    assert !should_fallback(500)
+    assert !should_fallback(200)
+}
+
+test "health models and unknown route answer without a socket" {
+    let cfg = ServerConfig { upstreams: [], keys: [], models: ["demo/default"] }
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [], used: [], flights: [], bodies: [] })
+    provide { Exchange.Gw(cfg.clone()), WorkerHandler.Gw(cfg.clone()), http.Client.Stub(http.ClientStubConfig.empty()), Budget.Memory(move sh) } {
+        let r = http.call_exchange(http.TestReq.get("/health"))
+        assert r.status == 200u16
+        let m = http.call_exchange(http.TestReq.get("/v1/models"))
+        assert m.status == 200u16
+        let body = std.text.from_utf8_slice(m.body.view_of()) ?? ""
+        assert body.contains("demo/default")
+        let n = http.call_exchange(http.TestReq.get("/nope"))
+        assert n.status == 404u16
+    }
+}
+
+test "budget service accounts spend per key" {
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [KeyCfg { id: "k", budget_tokens: 10 }], used: [], flights: [], bodies: [] })
+    provide { Budget.Memory(move sh) } {
+        assert Budget.index("k") is .Some(0u64)
+        assert Budget.index("bad") is .None
+        assert Budget.cap(0) == 10u64
+        assert Budget.used(0) == 0u64
+        Budget.spend(0, 3)
+        Budget.spend(0, 3)
+        assert Budget.used(0) == 6u64
+    }
+}
+
+test "chat validation and auth answer without a socket" {
+    let cfg = ServerConfig {
+        upstreams: [UpstreamCfg { name: "dead", base: "http://127.0.0.1:9", models: ["a/"], api_key: .None }],
+        keys: [KeyCfg { id: "good", budget_tokens: 0 }],
+        models: [],
+    }
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: cfg.keys.clone(), used: [], flights: [], bodies: [] })
+    provide { Exchange.Gw(cfg.clone()), Budget.Memory(move sh), WorkerHandler.Gw(cfg.clone()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let bad = http.call_exchange(http.TestReq.post("/v1/chat/completions").body_text("{oops"))
+        assert bad.status == 400u16
+        let body_bad = std.text.from_utf8_slice(bad.body.view_of()) ?? ""
+        assert body_bad.contains("invalid_request")
+        let empty = http.call_exchange(http.TestReq.post("/v1/chat/completions").body_text("{\"model\":\"\",\"messages\":[]}"))
+        assert empty.status == 400u16
+        let body_empty = std.text.from_utf8_slice(empty.body.view_of()) ?? ""
+        assert body_empty.contains("invalid_model")
+        let noauth = http.call_exchange(http.TestReq.post("/v1/chat/completions").body_text("{\"model\":\"a/x\",\"messages\":[]}"))
+        assert noauth.status == 401u16
+        let unknown = http.call_exchange(http.TestReq.post("/v1/chat/completions").bearer("bad").body_text("{\"model\":\"a/x\",\"messages\":[]}"))
+        assert unknown.status == 401u16
+        let body_unknown = std.text.from_utf8_slice(unknown.body.view_of()) ?? ""
+        assert body_unknown.contains("unknown_key")
+        let exhausted = http.call_exchange(http.TestReq.post("/v1/chat/completions").bearer("good").body_text("{\"model\":\"a/x\",\"messages\":[]}"))
+        assert exhausted.status == 429u16
+        let body_exhausted = std.text.from_utf8_slice(exhausted.body.view_of()) ?? ""
+        assert body_exhausted.contains("budget_exhausted")
+        let big = Vec.new<u8>()
+        for i in 0..1048577u64 { big.push(120u8) }
+        let big_req = http.TestReq.post("/v1/chat/completions").body_bytes(big.view_of())
+        let big_res = http.call_exchange(big_req)
+        assert big_res.status == 413u16
+    }
+}
+
+test "nonstreaming falls back across matching upstreams on gateway-class failure" {
+    let cfg = ServerConfig {
+        upstreams: [
+            UpstreamCfg { name: "first", base: "http://127.0.0.1:9", models: ["fb/"], api_key: .None },
+            UpstreamCfg { name: "second", base: "http://127.0.0.1:10", models: ["fb/"], api_key: .None },
+        ],
+        keys: [],
+        models: [],
+    }
+    let stub_cfg = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 502u16, headers: http.ClientHeaders.new(), body: [] })
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [], used: [], flights: [], bodies: [] })
+    provide { Exchange.Gw(cfg.clone()), WorkerHandler.Gw(cfg.clone()), http.Client.Stub(stub_cfg), Budget.Memory(move sh) } {
+        let before = http.ClientStubCtrl.request_count()
+        let res = http.call_exchange(http.TestReq.post("/v1/chat/completions").body_text("{\"model\":\"fb/x\",\"messages\":[],\"stream\":false}"))
+        let after = http.ClientStubCtrl.request_count()
+        assert res.status == 502u16
+        assert after - before >= 2u64
+        let body_text = std.text.from_utf8_slice(res.body.view_of()) ?? ""
+        let saw_second = false
+        for pair in res.headers.view_of() {
+            if pair.0 == "X-Bloodrouter-Upstream" && pair.1 == "second" { saw_second = true }
+        }
+        assert saw_second
+        let _ = body_text
+    }
+}
+
+
 
 
