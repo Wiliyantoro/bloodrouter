@@ -388,10 +388,17 @@ priv fn serve(cfg: ServerConfig) -> u8 needs { http.HostLookup, std.sys.Net, std
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Host, std.sys.Env } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     provide { http.DnsLookup, std.tasks.PoolTasks } {
         provide { http.HostLookup.Cached(300000000000) } {
             let cfg = load_config()
+            for up in cfg.upstreams.view_of() {
+                let base = "${up.base}"
+                if !(base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost")) {
+                    std.sys.Stdio.eprintln("bloodrouter: upstream base must be plain HTTP on localhost: $base")
+                    return 2
+                }
+            }
             try { serve(cfg)?; 0 } catch { std.sys.IoError { .. } => 2, _ => 2 }
         }
     }

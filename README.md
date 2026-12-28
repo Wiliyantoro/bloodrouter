@@ -26,6 +26,8 @@ Configuration is one JSON document in `BLOODROUTER_CONFIG`:
 
 Non-streaming falls back to the next matching upstream on transport failure or `502`/`503`/`504`. Streaming splices the first matching upstream's SSE response; `X-Bloodrouter-Upstream` names the answering upstream.
 
+The caller's `Authorization` header is forwarded to the upstream, streaming included. Upstreams are plain HTTP on localhost; bloodrouter does not hold provider API keys — keys stay in the local router behind it.
+
 Usage accounting charges `usage.total_tokens` from the upstream reply: the JSON `usage` object for non-streaming, and the stream body for `stream:true`. Budget state lives in memory for the process lifetime.
 
 ## Test
