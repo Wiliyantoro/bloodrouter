@@ -46,5 +46,10 @@ jobs:
       - name: Run Blood check and test
         run: |
           export PATH="$PWD/blood-home:$PATH"
-          blood check
-          blood test
+          set +e
+          blood check > /tmp/blood-ci.log 2>&1
+          check_status=$?
+          blood test >> /tmp/blood-ci.log 2>&1
+          test_status=$?
+          head -30 /tmp/blood-ci.log | while IFS= read -r line; do echo "::error::$line"; done
+          exit $((check_status != 0 ? check_status : test_status))
