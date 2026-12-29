@@ -1,7 +1,7 @@
 # Load test — bloodrouter — 28 Dec 2026
 
 Concurrency and SSE behaviour measured locally with
-[`tools/load_test.py`](../tools/load_test.py) against Blood 0.0.25.
+[`tools/load_test.py`](../tools/load_test.py) against Blood 0.0.25 (pre-upgrade run; the 0.0.26 upgrade did not re-measure load).
 This file ports the bloodgate load test to bloodrouter; the original
 bloodgate run stays in `Wiliyantoro/bloodgate` `docs/load-test.md` and
 is **not** copied here as a bloodrouter result. All numbers below are
