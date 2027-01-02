@@ -13,7 +13,8 @@ Ringkasan keputusan dari `SYNC.md` bloodgate untuk bloodrouter setelah konsolida
 
 - Non-streaming fallback **hanya transport failure atau 502/503/504**, tidak pernah 4xx dan tidak pernah 500 (bisa sudah bill tokens).
 - Streaming SSE incremental passthrough, satu upstream dipilih di awal, **no fallback mid-SSE**; piped SSE tidak bawa header `X-Bloodrouter-Upstream`, header hanya non-streaming.
-- Body cap 1 MiB → `413` bentuk OpenAI; model kosong → `400`; error bentuk OpenAI.
+- Body cap 1 MiB → `413` framework (route chat BodyPlan.Worker, audit 2 Jan 2027); model kosong → `400`; error lain bentuk OpenAI.
+- Chat di worker pool (8), bukan inline reactor; akumulasi stream hanya tail 64 KiB per flight, dibebaskan saat selesai, cap stream 64 MiB.
 
 ## Proses
 
