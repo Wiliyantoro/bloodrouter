@@ -18,4 +18,4 @@ Ringkasan keputusan dari `SYNC.md` bloodgate untuk bloodrouter setelah konsolida
 ## Proses
 
 - **PR-first**: branch + PR, tidak push langsung main, merge hanya atas OK eksplisit Kang Willy kecuali bundle push+PR+merge sekaligus; commit kecil satu perubahan semantik; kabari link PR sisi lain.
-- Parity/perubahan dicatat di dokumen ini/README pada PR yang sama; Blood 0.0.26 pinned, pre-alpha, rerun `blood check` + `blood test` sebelum klaim paritas.
+- Parity/perubahan dicatat di dokumen ini/README pada PR yang sama; Blood 0.0.30 pinned, pre-alpha, rerun `blood check` + `blood test` sebelum klaim paritas.

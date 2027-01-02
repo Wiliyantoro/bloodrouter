@@ -2,7 +2,50 @@
 
 LLM gateway/router server in Blood: OpenAI-compatible chat completions with SSE streaming passthrough, multi-upstream config routing, and per-key budget/usage accounting.
 
-Built and tested against Blood 0.0.26. Blood is early pre-alpha with no backward compatibility before 1.0; re-run `blood check` and `blood test` after upgrading before claiming parity.
+Built and tested against Blood 0.0.30. Blood is early pre-alpha with no backward compatibility before 1.0; re-run `blood check` and `blood test` after upgrading before claiming parity.
+
+## Quickstart (5 minutes, no provider key)
+
+You need Blood 0.0.30 and clang. Blood is early pre-alpha; use the
+pinned release from https://github.com/anomalyco/blood/releases/tag/v0.0.30
+(verify the archive against its `SHA256SUMS.txt`), put `blood` on
+`PATH`, then:
+
+```
+git clone https://github.com/Wiliyantoro/bloodrouter
+cd bloodrouter
+blood build
+bash scripts/demo.sh
+```
+
+The demo starts the bundled mock upstream and the gateway on
+localhost, then proves `GET /health`, `GET /v1/models`, a wrong key
+getting `401`, one non-streaming reply, one SSE stream ending in
+`[DONE]`, and a per-key budget that stays spent (`429`) across a
+gateway restart. No provider API key is involved.
+
+To put bloodrouter in front of a real local OpenAI-compatible router
+(for example 9RouterX), copy `examples/config.9routerx.json`, adjust
+the upstream port and the local key, and run:
+
+```
+BLOODROUTER_PORT=8787 \
+BLOODROUTER_CONFIG="$(cat examples/config.9routerx.json)" \
+./bloodrouter
+curl 127.0.0.1:8787/health
+curl 127.0.0.1:8787/v1/models -H 'Authorization: Bearer change-me-local-key'
+curl -X POST 127.0.0.1:8787/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer change-me-local-key' \
+  -d '{"model":"rx/default","messages":[{"role":"user","content":"hi"}],"stream":true}'
+```
+
+The `rx/` prefix routes to that upstream and is stripped before
+forwarding, so the upstream sees model `default`; rename the prefix
+and model to whatever your local router serves. The example port
+`20128` is a placeholder for your router's localhost port.
+Provider keys stay in that local router: bloodrouter only speaks
+plain HTTP to localhost upstreams and never holds provider keys.
 
 ## Endpoints
 

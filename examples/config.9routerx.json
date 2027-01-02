@@ -1,0 +1,1 @@
+{"keys":[{"budget_tokens":100000,"id":"change-me-local-key"}],"models":["rx/default"],"upstreams":[{"base":"http://127.0.0.1:20128","models":["rx/"],"name":"9routerx"}]}
