@@ -20,3 +20,4 @@ Ringkasan keputusan dari `SYNC.md` bloodgate untuk bloodrouter setelah konsolida
 
 - **PR-first**: branch + PR, tidak push langsung main, merge hanya atas OK eksplisit Kang Willy kecuali bundle push+PR+merge sekaligus; commit kecil satu perubahan semantik; kabari link PR sisi lain.
 - Parity/perubahan dicatat di dokumen ini/README pada PR yang sama; Blood 0.0.30 pinned, pre-alpha, rerun `blood check` + `blood test` sebelum klaim paritas.
+- Hardening audit source 2 Jan 2027: duplicate JSON key ditolak 400 sebelum routing (parser differential std.json), auth+budget sebelum decode JSON, file budget AtomicFile 0600 durable, cap eksplisit (body 1 MiB, stream 64 MiB, tail 64 KiB, 8 worker, 64 in-flight, 64 koneksi), pin compiler manual + SHA dicatat, scrub env BLOOD_* saat build, supervisor + MemoryMax (contoh examples/bloodrouter.service).
