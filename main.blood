@@ -63,11 +63,15 @@ priv fn bearer(req: http.Request) -> Option<str> {
     }
 }
 
+priv struct FlightState {
+    key_index: Option<u64>,
+    tail: Vec<u8>,
+}
+
 priv struct BudgetState {
     keys: Vec<KeyCfg>,
     used: Vec<u64>,
-    flights: Vec<Option<str>>,
-    bodies: Vec<Vec<u8>>,
+    flights: Vec<Option<FlightState>>,
     file_path: str,
 }
 
@@ -76,10 +80,9 @@ pub shareable service Budget {
     fn used(i: u64) -> u64;
     fn cap(i: u64) -> u64;
     fn spend(i: u64, tokens: u64);
-    fn register_flight(key: Option<str>) -> u64;
-    fn flight_key(raw: u64) -> Option<str>;
+    fn register_flight(key_index: Option<u64>) -> u64;
     fn append_flight(raw: u64, chunk: [u8]);
-    fn flight_body(raw: u64) -> Vec<u8>;
+    fn finish_flight(raw: u64) -> Option<(Option<u64>, Vec<u8>)>;
 }
 
 pub layer Budget.Memory(move sh: std.sync.Shared<std.sync.Mutex<BudgetState>>): Budget needs { std.sys.Fs } {
@@ -99,20 +102,14 @@ pub layer Budget.Memory(move sh: std.sync.Shared<std.sync.Mutex<BudgetState>>): 
             persist_budget(mut r)
         }
     }
-    fn register_flight(key: Option<str>) -> u64 {
-        std.sync.Shared.with_mutex<BudgetState, u64>(sh) { mut r => { r.flights.push(key.clone()); r.bodies.push([]); r.flights.len() - 1u64 } }
-    }
-    fn flight_key(raw: u64) -> Option<str> {
-        std.sync.Shared.with_mutex<BudgetState, Option<str>>(sh) { mut r => if raw < r.flights.len() { r.flights[raw].clone() } else { .None } }
+    fn register_flight(key_index: Option<u64>) -> u64 {
+        std.sync.Shared.with_mutex<BudgetState, u64>(sh) { mut r => register_flight_in(mut r, key_index) }
     }
     fn append_flight(raw: u64, chunk: [u8]) {
-        std.sync.Shared.with_mutex<BudgetState, ()>(sh) { mut r => {
-            while r.bodies.len() <= raw { r.bodies.push([]) }
-            r.bodies[raw].push_bytes(chunk)
-        } }
+        std.sync.Shared.with_mutex<BudgetState, ()>(sh) { mut r => append_flight_in(mut r, raw, chunk) }
     }
-    fn flight_body(raw: u64) -> Vec<u8> {
-        std.sync.Shared.with_mutex<BudgetState, Vec<u8>>(sh) { mut r => if raw < r.bodies.len() { r.bodies[raw].clone() } else { [] } }
+    fn finish_flight(raw: u64) -> Option<(Option<u64>, Vec<u8>)> {
+        std.sync.Shared.with_mutex<BudgetState, Option<(Option<u64>, Vec<u8>)>>(sh) { mut r => finish_flight_in(mut r, raw) }
     }
 }
 
@@ -125,6 +122,50 @@ priv fn key_index(mut st: BudgetState, key: str) -> Option<u64> {
 
 priv fn used_of(mut st: BudgetState, i: u64) -> u64 {
     if i < st.used.len() { st.used[i] } else { 0u64 }
+}
+
+// Streaming usage lives in the final SSE chunk, so only a bounded tail
+// window is retained per flight; entries are freed on finish and slots
+// reused. No raw key and no full response body is ever stored.
+priv const FLIGHT_TAIL_BYTES: u64 = 65536
+
+priv fn register_flight_in(mut st: BudgetState, key_index: Option<u64>) -> u64 {
+    for i in 0..st.flights.len() {
+        if st.flights[i] is .None {
+            st.flights[i] = .Some(FlightState { key_index: key_index, tail: [] })
+            return i
+        }
+    }
+    st.flights.push(.Some(FlightState { key_index: key_index, tail: [] }))
+    st.flights.len() - 1u64
+}
+
+priv fn append_flight_in(mut st: BudgetState, raw: u64, chunk: [u8]) {
+    if raw >= st.flights.len() { return }
+    match st.flights[raw].clone() {
+        .Some(f) => {
+            f.tail.push_bytes(chunk)
+            if f.tail.len() > FLIGHT_TAIL_BYTES {
+                let keep_from = f.tail.len() - FLIGHT_TAIL_BYTES
+                let kept = Vec.new<u8>()
+                kept.push_bytes(f.tail[keep_from..f.tail.len()])
+                f.tail = kept
+            }
+            st.flights[raw] = .Some(f)
+        },
+        .None => (),
+    }
+}
+
+priv fn finish_flight_in(mut st: BudgetState, raw: u64) -> Option<(Option<u64>, Vec<u8>)> {
+    if raw >= st.flights.len() { return .None }
+    match st.flights[raw].clone() {
+        .Some(f) => {
+            st.flights[raw] = .None
+            .Some((f.key_index, f.tail.clone()))
+        },
+        .None => .None,
+    }
 }
 
 @derive(std.Json)
@@ -173,6 +214,12 @@ priv fn load_budget_file(path: str, keys: Vec<KeyCfg>) -> Vec<u64> needs { std.s
 priv fn scan_usage_tokens(text: str) -> u64 {
     let needle = "\"usage\":"
     let at = std.text.find(text, needle) ?? return 0u64
+    let last = at
+    while true {
+        let nxt = std.text.find_from(text, needle, last + 1u64) ?? break
+        last = nxt
+    }
+    let at = last
     let open = std.text.find_from(text, "{", at) ?? return 0u64
     let close = std.text.find_from(text, "}", open) ?? return 0u64
     let frag = text[open..close + 1].clone()
@@ -197,9 +244,11 @@ priv layer Exchange.Gw(move cfg: ServerConfig): http.Exchange needs { Budget, ht
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Get, "/health", ROUTE_HEALTH, http.BodyPlan.Discard)?
         b.add_with_plan(http.Method.Get, "/v1/models", ROUTE_MODELS, http.BodyPlan.Discard)?
-        // Buffer plan allows up to 8 MiB so the worker's own 1 MiB check can
-        // answer with the OpenAI error shape instead of a plain framework 413.
-        b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Buffer { max_bytes: Option.Some(8388608) })?
+        // Worker plan: chat runs on the worker pool, never inline on the
+        // reactor, so a slow completion cannot serialize other chats.
+        // Trade-off: bodies over 1 MiB get the framework 413, not the
+        // OpenAI error shape.
+        b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Worker { max_bytes: Option.Some(1048576) })?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -228,15 +277,12 @@ priv layer Exchange.Gw(move cfg: ServerConfig): http.Exchange needs { Budget, ht
             out.push_bytes(chunk)
         }
         if done {
-            let key = Budget.flight_key(raw)
-            match key {
-                .Some(id) => {
-                    let body = Budget.flight_body(raw)
-                    let text = std.text.from_utf8(body.clone()) catch { _ => "" }
+            match Budget.finish_flight(raw) {
+                .Some((key_index, tail)) => {
+                    let text = std.text.from_utf8(tail.clone()) catch { _ => "" }
                     let tokens = scan_usage_tokens(text)
                     if tokens > 0u64 {
-                        let i = Budget.index(id)
-                        match i { .Some(n) => Budget.spend(n, tokens), .None => () }
+                        match key_index { .Some(n) => Budget.spend(n, tokens), .None => () }
                     }
                 },
                 .None => (),
@@ -294,7 +340,7 @@ priv fn eligible_upstreams(cfg: ServerConfig, model: str) -> Vec<(u64, str, str)
     out
 }
 
-priv fn upstream_request(up: UpstreamCfg, rewritten: str, auth: Option<str>) -> http.ClientRequest {
+priv fn upstream_request(up: UpstreamCfg, rewritten: str, auth: Option<str>, stream: bool) -> http.ClientRequest {
     let url = "${up.base}/v1/chat/completions"
     let req = http.ClientRequest.post(url).with_json_body(rewritten.clone())
     let req = match auth {
@@ -304,7 +350,7 @@ priv fn upstream_request(up: UpstreamCfg, rewritten: str, auth: Option<str>) -> 
         },
         .None => req,
     }
-    req.with_timeout(http.ClientTimeout.streaming())
+    if stream { req.with_timeout(http.ClientTimeout.streaming()) } else { req.with_timeout(http.ClientTimeout.default()) }
 }
 
 priv fn upstream_response(resp: http.ClientResponse, name: str) -> http.Response {
@@ -328,7 +374,7 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
         let stream = chat.stream ?? false
         let auth = bearer(req)
         let caller_auth = req.header("authorization")
-        let keyopt: Option<str> = .None
+        let keyopt: Option<u64> = .None
         if cfg.keys.len() > 0 {
             match auth {
                 .None => return http.Outcome.Reply(api_error(401, "unauthorized", "Bearer key required")),
@@ -339,7 +385,7 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
                     if used >= cap {
                         return http.Outcome.Reply(api_error(429, "budget_exhausted", "key budget exhausted"))
                     }
-                    keyopt = .Some(k.clone())
+                    keyopt = .Some(i)
                 },
             }
         } else {
@@ -355,8 +401,8 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
             let (ui, name, stripped) = first_owned
             let up = cfg.upstreams.get_view(ui) ?? return http.Outcome.Reply(api_error(502, "no_upstream", "no upstream"))
             let rewritten = rewrite_model(text, chat.model.clone(), stripped.clone())
-            let req_up = upstream_request(up, rewritten.clone(), caller_auth.clone())
-            let raw = Budget.register_flight(keyopt.clone())
+            let req_up = upstream_request(up, rewritten.clone(), caller_auth.clone(), stream)
+            let raw = Budget.register_flight(keyopt)
             let flight = http.FlightId.new(raw)
             let _ = name
             return http.Outcome.Pipe { upstream: req_up, flight: move flight }
@@ -369,7 +415,7 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
             let (ui, name, stripped) = row_owned
             let up = cfg.upstreams.get_view(ui) ?? continue
             let rewritten = rewrite_model(text, chat.model.clone(), stripped.clone())
-            let req_up = upstream_request(up, rewritten.clone(), caller_auth.clone())
+            let req_up = upstream_request(up, rewritten.clone(), caller_auth.clone(), stream)
             let resp = try { http.Client.execute(req_up)? } catch { _ => { continue } }
             if should_fallback(resp.status) {
                 last_err = upstream_response(resp.clone(), name.clone())
@@ -384,10 +430,7 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
                 let body_text = std.text.from_utf8(resp.body.clone()) catch { _ => "" }
                 let tokens = scan_usage_tokens(body_text)
                 if tokens > 0u64 {
-                    match keyopt.clone() {
-                        .Some(k) => { let i = Budget.index(k) ?? 999999u64; if i < 999999u64 { Budget.spend(i, tokens) } },
-                        .None => (),
-                    }
+                    match keyopt { .Some(i) => Budget.spend(i, tokens), .None => () }
                 }
                 http.Outcome.Reply(out_resp)
             },
@@ -417,14 +460,14 @@ priv fn serve(cfg: ServerConfig) -> u8 needs { http.HostLookup, std.sys.Net, std
             return 2
         },
     }
-    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 64 }, workers: 2 }) catch { err => fail err }
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 64 }, workers: 8 }) catch { err => fail err }
     defer pool.release()
     let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: port.to_u16(), max_conns: 64 }) catch { err => fail err }
     defer handle.release()
-    let pipe = http.PipeConfig { client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true), max_in_flight: 64 }
+    let pipe = http.PipeConfig { client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_max_stream_body_bytes(Option.Some(67108864)), max_in_flight: 64 }
     let budget_file = std.sys.Env.var("BLOODROUTER_BUDGET_FILE") ?? "bloodrouter-budget.json"
     let initial_used = load_budget_file(budget_file.clone(), cfg.keys.clone())
-    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: cfg.keys.clone(), used: initial_used, flights: [], bodies: [], file_path: budget_file.clone() })
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: cfg.keys.clone(), used: initial_used, flights: [], file_path: budget_file.clone() })
     let fault: str = provide { tls.Disabled, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), http.SseHub.None, std.sys.SystemFs, Budget.Memory(move sh), WorkerHandler.Gw(cfg.clone()) } {
         scope {
             let workers = fork { pool.run() }
@@ -570,7 +613,7 @@ test "parse_port accepts valid range and rejects invalid" {
 
 test "health models and unknown route answer without a socket" {
     let cfg = ServerConfig { upstreams: [], keys: [], models: ["demo/default"] }
-    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [], used: [], flights: [], bodies: [], file_path: "" })
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [], used: [], flights: [], file_path: "" })
     provide { Exchange.Gw(cfg.clone()), WorkerHandler.Gw(cfg.clone()), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.SystemFs, Budget.Memory(move sh) } {
         let r = http.call_exchange(http.TestReq.get("/health"))
         assert r.status == 200u16
@@ -585,7 +628,7 @@ test "health models and unknown route answer without a socket" {
 
 test "empty models fall back to default in /v1/models" {
     let cfg = ServerConfig { upstreams: [], keys: [], models: [] }
-    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [], used: [], flights: [], bodies: [], file_path: "" })
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [], used: [], flights: [], file_path: "" })
     provide { Exchange.Gw(cfg.clone()), WorkerHandler.Gw(cfg.clone()), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.SystemFs, Budget.Memory(move sh) } {
         let m = http.call_exchange(http.TestReq.get("/v1/models"))
         assert m.status == 200u16
@@ -596,7 +639,7 @@ test "empty models fall back to default in /v1/models" {
 }
 
 test "budget service accounts spend per key" {
-    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [KeyCfg { id: "k", budget_tokens: 10 }], used: [], flights: [], bodies: [], file_path: "" })
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [KeyCfg { id: "k", budget_tokens: 10 }], used: [], flights: [], file_path: "" })
     provide { std.sys.SystemFs, Budget.Memory(move sh) } {
         assert Budget.index("k") is .Some(0u64)
         assert Budget.index("bad") is .None
@@ -612,7 +655,7 @@ test "budget persist writes hashed key file and reloads usage" {
     let path = "/tmp/bloodrouter-budget-persist-test.json"
     let keys = Vec.new<KeyCfg>()
     keys.push(KeyCfg { id: "k", budget_tokens: 10 })
-    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: keys.clone(), used: [], flights: [], bodies: [], file_path: path.clone() })
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: keys.clone(), used: [], flights: [], file_path: path.clone() })
     provide { std.sys.SystemFs, Budget.Memory(move sh) } {
         Budget.spend(0, 6)
         assert Budget.used(0) == 6u64
@@ -633,7 +676,7 @@ test "chat validation and auth answer without a socket" {
         keys: [KeyCfg { id: "good", budget_tokens: 0 }],
         models: [],
     }
-    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: cfg.keys.clone(), used: [], flights: [], bodies: [], file_path: "" })
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: cfg.keys.clone(), used: [], flights: [], file_path: "" })
     provide { Exchange.Gw(cfg.clone()), std.sys.SystemFs, Budget.Memory(move sh), WorkerHandler.Gw(cfg.clone()), http.Client.Stub(http.ClientStubConfig.empty()) } {
         let bad = http.call_exchange(http.TestReq.post("/v1/chat/completions").body_text("{oops"))
         assert bad.status == 400u16
@@ -657,9 +700,8 @@ test "chat validation and auth answer without a socket" {
         for i in 0..1048577u64 { big.push(120u8) }
         let big_req = http.TestReq.post("/v1/chat/completions").body_bytes(big.view_of())
         let big_res = http.call_exchange(big_req)
+        // Worker plan cap: framework 413 before the handler runs.
         assert big_res.status == 413u16
-        let big_body = std.text.from_utf8_slice(big_res.body.view_of()) ?? ""
-        assert big_body.contains("body_too_large")
     }
 }
 
@@ -673,7 +715,7 @@ test "nonstreaming falls back across matching upstreams on gateway-class failure
         models: [],
     }
     let stub_cfg = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 502u16, headers: http.ClientHeaders.new(), body: [] })
-    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [], used: [], flights: [], bodies: [], file_path: "" })
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [], used: [], flights: [], file_path: "" })
     provide { Exchange.Gw(cfg.clone()), WorkerHandler.Gw(cfg.clone()), http.Client.Stub(stub_cfg), std.sys.SystemFs, Budget.Memory(move sh) } {
         let before = http.ClientStubCtrl.request_count()
         let res = http.call_exchange(http.TestReq.post("/v1/chat/completions").body_text("{\"model\":\"fb/x\",\"messages\":[],\"stream\":false}"))
@@ -693,3 +735,25 @@ test "nonstreaming falls back across matching upstreams on gateway-class failure
 
 
 
+
+test "flight tail is bounded, freed on finish, slot reused" {
+    let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: [KeyCfg { id: "k", budget_tokens: 10 }], used: [], flights: [], file_path: "" })
+    provide { std.sys.SystemFs, Budget.Memory(move sh) } {
+        let raw = Budget.register_flight(.Some(0u64))
+        let chunk = Vec.new<u8>()
+        for i in 0..40000u64 { chunk.push(120u8) }
+        Budget.append_flight(raw, chunk.view_of())
+        Budget.append_flight(raw, chunk.view_of())
+        Budget.append_flight(raw, chunk.view_of())
+        match Budget.finish_flight(raw) {
+            .Some((key_index, tail)) => {
+                assert key_index is .Some(0u64)
+                assert tail.len() == 65536u64
+            },
+            .None => assert false,
+        }
+        assert Budget.finish_flight(raw) is .None
+        let raw2 = Budget.register_flight(.None)
+        assert raw2 == raw
+    }
+}
