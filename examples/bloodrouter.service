@@ -1,0 +1,23 @@
+[Unit]
+Description=bloodrouter LLM gateway (localhost only)
+After=network.target
+
+[Service]
+Type=simple
+# Dedicated unprivileged user; budget file dir must be writable by it.
+User=bloodrouter
+WorkingDirectory=/opt/bloodrouter
+EnvironmentFile=/etc/bloodrouter/env
+ExecStart=/opt/bloodrouter/bloodrouter
+Restart=on-failure
+RestartSec=2
+# Blood is pre-alpha: contain memory and treat crashes as incidents.
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/bloodrouter
+
+[Install]
+WantedBy=multi-user.target

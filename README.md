@@ -100,3 +100,38 @@ curl -X POST 127.0.0.1:8787/v1/chat/completions -H 'Content-Type: application/js
 
 MIT — see [LICENSE](LICENSE).
 
+
+## Hardening (audit 2 Jan 2027)
+
+Blood is pre-alpha and its ownership checker is acknowledged unsound
+upstream, so run bloodrouter as a contained localhost sidecar:
+
+- Bind is loopback only and upstreams must be plain HTTP on
+  `127.0.0.1`/`localhost` (enforced at startup). Never point it at a
+  provider directly and never give it provider keys; caller
+  `Authorization` is forwarded to the local upstream only.
+- Caps are explicit: request body 1 MiB (framework `413`), stream
+  body 64 MiB, 64 KiB retained tail per stream, 8 chat workers,
+  64 in-flight offloads, 64 connections. Excess work queues or is
+  refused by the framework; there is no unbounded buffer.
+- Auth and budget are checked before JSON decode, and duplicate JSON
+  object keys at any depth (escapes decoded, so `"model"` collides
+  with `"\u006dodel"`) are rejected `400 duplicate_key` before
+  routing, because std.json APIs disagree on duplicate semantics.
+- The budget file is written atomically with mode `0600`
+  (`AtomicFile.create(path, 0600)` + durable commit) and stores only
+  SHA-256 hashes of key ids.
+- Pin the compiler manually: Blood 0.0.30 archive SHA-256
+  `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`.
+  Do not auto-update the build machine (`blood update` manifests are
+  unsigned). Scrub build env before compiling, because `BLOOD_CPU`
+  is passed to clang verbatim and `BLOOD_CC`/`LIBLLVM` select tools:
+
+  ```
+  env -i PATH="$PATH" HOME="$HOME" blood build
+  ```
+
+- Run under a supervisor with a memory cap; a safe-code crash is a
+  potential security incident, so restart and rotate local keys
+  after one. Example: `examples/bloodrouter.service`
+  (`MemoryMax=256M`, `Restart=on-failure`, sandboxing options).

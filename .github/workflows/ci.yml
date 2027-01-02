@@ -41,10 +41,14 @@ jobs:
       - name: Fetch Blood package provenance
         run: |
           export PATH="/tmp/blood-home:$PATH"
+          # Scrub BLOOD_* build knobs (BLOOD_CPU reaches clang verbatim,
+          # BLOOD_CC/LIBLLVM select tools) per audit 2 Jan 2027.
+          for v in $(compgen -e BLOOD_); do unset "$v"; done
           blood pkg fetch
 
       - name: Run Blood check and test
         run: |
           export PATH="/tmp/blood-home:$PATH"
+          for v in $(compgen -e BLOOD_); do unset "$v"; done
           blood check
           blood test

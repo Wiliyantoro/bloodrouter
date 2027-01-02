@@ -187,8 +187,16 @@ priv fn persist_budget(mut st: BudgetState) needs { std.sys.Fs } {
     }
     let json = std.json.encode<Vec<BudgetEntry>>(entries)
     let bytes = std.bytes.of_str(json)
+    // AtomicFile with explicit 0600: write_durable/write_atomic stage
+    // 0644 (audit 2 Jan 2027), widening the budget file mode.
     try {
-        std.sys.Fs.write_durable(st.file_path.clone(), bytes.view_of(), std.os.SyncMode.Stable)?
+        let f = std.sys.AtomicFile.create(st.file_path.clone(), 384u32)?
+        let wrote = try { std.sys.AtomicFile.write_all(f, bytes.view_of())?; true } catch { _ => false }
+        if wrote {
+            std.sys.AtomicFile.commit_durable(move f, std.os.SyncMode.Stable)?
+        } else {
+            std.sys.AtomicFile.abort(move f)
+        }
     } catch {
         _ => (),
     }
@@ -209,6 +217,150 @@ priv fn load_budget_file(path: str, keys: Vec<KeyCfg>) -> Vec<u64> needs { std.s
         }
     }
     used
+}
+
+
+// Duplicate JSON keys are read inconsistently across std.json APIs
+// (Cursor first-wins, Value/Doc last-wins) and vs upstreams, a parser
+// differential on routing fields like "model". Reject any duplicate
+// key at any nesting level before decode/routing/rewrite. Keys are
+// compared after escape decoding, so "model" and "\u006dodel" collide.
+// Malformed input reports no duplicate; the typed decode errors next.
+priv fn dup_skip_ws(b: Vec<u8>, pos: u64) -> u64 {
+    let i = pos
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i += 1u64 }
+    i
+}
+
+priv fn dup_hex4(b: Vec<u8>, pos: u64) -> (u64, u64, bool) {
+    if pos + 4u64 > b.len() { return (pos, 0u64, false) }
+    let v = 0u64
+    for k in 0..4u64 {
+        let c = b[pos + k]
+        let d = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else { return (pos, 0u64, false) }
+        v = v * 16u64 + d.to_u64()
+    }
+    (pos + 4u64, v, true)
+}
+
+priv fn dup_push_utf8(mut out: Vec<u8>, cp: u64) {
+    if cp < 128u64 {
+        out.push(cp.to_u8())
+    } else if cp < 2048u64 {
+        out.push((192u64 + cp / 64u64).to_u8())
+        out.push((128u64 + cp % 64u64).to_u8())
+    } else if cp < 65536u64 {
+        out.push((224u64 + cp / 4096u64).to_u8())
+        out.push((128u64 + (cp / 64u64) % 64u64).to_u8())
+        out.push((128u64 + cp % 64u64).to_u8())
+    } else {
+        out.push((240u64 + cp / 262144u64).to_u8())
+        out.push((128u64 + (cp / 4096u64) % 64u64).to_u8())
+        out.push((128u64 + (cp / 64u64) % 64u64).to_u8())
+        out.push((128u64 + cp % 64u64).to_u8())
+    }
+}
+
+// Parse a JSON string at b[pos]=='"'. Returns (next pos, decoded, ok).
+priv fn dup_string(b: Vec<u8>, pos: u64) -> (u64, str, bool) {
+    if pos >= b.len() || b[pos] != 34u8 { return (pos, "", false) }
+    let out = Vec.new<u8>()
+    let i = pos + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            let text = std.text.from_utf8(out.clone()) catch { _ => return (i + 1u64, "", false) }
+            return (i + 1u64, text, true)
+        }
+        if c == 92u8 {
+            if i + 1u64 >= b.len() { return (i, "", false) }
+            let e = b[i + 1u64]
+            if e == 34u8 { out.push(34u8); i += 2u64 }
+            else if e == 92u8 { out.push(92u8); i += 2u64 }
+            else if e == 47u8 { out.push(47u8); i += 2u64 }
+            else if e == 98u8 { out.push(8u8); i += 2u64 }
+            else if e == 102u8 { out.push(12u8); i += 2u64 }
+            else if e == 110u8 { out.push(10u8); i += 2u64 }
+            else if e == 114u8 { out.push(13u8); i += 2u64 }
+            else if e == 116u8 { out.push(9u8); i += 2u64 }
+            else if e == 117u8 {
+                let (np, cp, ok) = dup_hex4(b.clone(), i + 2u64)
+                if !ok { return (i, "", false) }
+                i = np
+                let code = cp
+                if code >= 55296u64 && code <= 56319u64 && i + 6u64 <= b.len() && b[i] == 92u8 && b[i + 1u64] == 117u8 {
+                    let (np2, lo, ok2) = dup_hex4(b.clone(), i + 2u64)
+                    if ok2 && lo >= 56320u64 && lo <= 57343u64 {
+                        code = 65536u64 + (code - 55296u64) * 1024u64 + (lo - 56320u64)
+                        i = np2
+                    }
+                }
+                dup_push_utf8(mut out, code)
+            } else { return (i, "", false) }
+        } else {
+            out.push(c)
+            i += 1u64
+        }
+    }
+    (i, "", false)
+}
+
+// Scan one JSON value. Returns (next pos, duplicate found, ok).
+priv fn dup_value(b: Vec<u8>, pos: u64, depth: u64) -> (u64, bool, bool) {
+    if depth > 128u64 { return (pos, false, false) }
+    let i = dup_skip_ws(b.clone(), pos)
+    if i >= b.len() { return (i, false, false) }
+    let c = b[i]
+    if c == 123u8 {
+        let keys = Vec.new<str>()
+        let j = dup_skip_ws(b.clone(), i + 1u64)
+        if j < b.len() && b[j] == 125u8 { return (j + 1u64, false, true) }
+        while true {
+            let (np, key, ok) = dup_string(b.clone(), dup_skip_ws(b.clone(), j))
+            if !ok { return (j, false, false) }
+            for seen in keys.view_of() {
+                if seen == key { return (np, true, true) }
+            }
+            keys.push(key)
+            let colon = dup_skip_ws(b.clone(), np)
+            if colon >= b.len() || b[colon] != 58u8 { return (colon, false, false) }
+            let (vp, dup, vok) = dup_value(b.clone(), colon + 1u64, depth + 1u64)
+            if dup { return (vp, true, true) }
+            if !vok { return (vp, false, false) }
+            let after = dup_skip_ws(b.clone(), vp)
+            if after < b.len() && b[after] == 44u8 { j = after + 1u64; continue }
+            if after < b.len() && b[after] == 125u8 { return (after + 1u64, false, true) }
+            return (after, false, false)
+        }
+        (j, false, false)
+    } else if c == 91u8 {
+        let j = dup_skip_ws(b.clone(), i + 1u64)
+        if j < b.len() && b[j] == 93u8 { return (j + 1u64, false, true) }
+        while true {
+            let (vp, dup, vok) = dup_value(b.clone(), j, depth + 1u64)
+            if dup { return (vp, true, true) }
+            if !vok { return (vp, false, false) }
+            let after = dup_skip_ws(b.clone(), vp)
+            if after < b.len() && b[after] == 44u8 { j = after + 1u64; continue }
+            if after < b.len() && b[after] == 93u8 { return (after + 1u64, false, true) }
+            return (after, false, false)
+        }
+        (j, false, false)
+    } else if c == 34u8 {
+        let (np, _s, ok) = dup_string(b.clone(), i)
+        (np, false, ok)
+    } else {
+        let j = i
+        while j < b.len() && b[j] != 44u8 && b[j] != 125u8 && b[j] != 93u8 && b[j] != 32u8 && b[j] != 9u8 && b[j] != 10u8 && b[j] != 13u8 { j += 1u64 }
+        if j == i { return (j, false, false) }
+        (j, false, true)
+    }
+}
+
+pub fn has_duplicate_json_key(text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    let (_pos, dup, _ok) = dup_value(b, 0u64, 0u64)
+    dup
 }
 
 priv fn scan_usage_tokens(text: str) -> u64 {
@@ -366,12 +518,9 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
         if bytes.len() > MAX_BODY_BYTES {
             return http.Outcome.Reply(api_error(413, "body_too_large", "request body exceeds 1 MiB"))
         }
-        let text = std.text.from_utf8_slice(bytes) ?? ""
-        let chat = std.json.decode<ChatReq>(text) catch { _ => return http.Outcome.Reply(api_error(400, "invalid_request", "body must be JSON with a model field")) }
-        if chat.model.is_empty() {
-            return http.Outcome.Reply(api_error(400, "invalid_model", "model must not be empty"))
-        }
-        let stream = chat.stream ?? false
+        // Auth and budget run before any JSON decode: an unknown key
+        // gets 401 without paying parse/rewrite cost. The framework
+        // Worker plan already buffered at most 1 MiB before this.
         let auth = bearer(req)
         let caller_auth = req.header("authorization")
         let keyopt: Option<u64> = .None
@@ -391,6 +540,15 @@ priv layer WorkerHandler.Gw(move cfg: ServerConfig): http.WorkerHandler needs { 
         } else {
             keyopt = .None
         }
+        let text = std.text.from_utf8_slice(bytes) ?? ""
+        if has_duplicate_json_key(text) {
+            return http.Outcome.Reply(api_error(400, "duplicate_key", "duplicate JSON object keys are not accepted"))
+        }
+        let chat = std.json.decode<ChatReq>(text) catch { _ => return http.Outcome.Reply(api_error(400, "invalid_request", "body must be JSON with a model field")) }
+        if chat.model.is_empty() {
+            return http.Outcome.Reply(api_error(400, "invalid_model", "model must not be empty"))
+        }
+        let stream = chat.stream ?? false
         let eligible = eligible_upstreams(cfg, chat.model.clone())
         if eligible.len() == 0 {
             return http.Outcome.Reply(api_error(400, "unknown_model", "model matches no configured upstream"))
@@ -673,16 +831,18 @@ test "budget persist writes hashed key file and reloads usage" {
 test "chat validation and auth answer without a socket" {
     let cfg = ServerConfig {
         upstreams: [UpstreamCfg { name: "dead", base: "http://127.0.0.1:9", models: ["a/"] }],
-        keys: [KeyCfg { id: "good", budget_tokens: 0 }],
+        keys: [KeyCfg { id: "good", budget_tokens: 0 }, KeyCfg { id: "rich", budget_tokens: 100 }],
         models: [],
     }
     let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: cfg.keys.clone(), used: [], flights: [], file_path: "" })
     provide { Exchange.Gw(cfg.clone()), std.sys.SystemFs, Budget.Memory(move sh), WorkerHandler.Gw(cfg.clone()), http.Client.Stub(http.ClientStubConfig.empty()) } {
-        let bad = http.call_exchange(http.TestReq.post("/v1/chat/completions").body_text("{oops"))
+        let bad_noauth = http.call_exchange(http.TestReq.post("/v1/chat/completions").body_text("{oops"))
+        assert bad_noauth.status == 401u16
+        let bad = http.call_exchange(http.TestReq.post("/v1/chat/completions").bearer("rich").body_text("{oops"))
         assert bad.status == 400u16
         let body_bad = std.text.from_utf8_slice(bad.body.view_of()) ?? ""
         assert body_bad.contains("invalid_request")
-        let empty = http.call_exchange(http.TestReq.post("/v1/chat/completions").body_text("{\"model\":\"\",\"messages\":[]}"))
+        let empty = http.call_exchange(http.TestReq.post("/v1/chat/completions").bearer("rich").body_text("{\"model\":\"\",\"messages\":[]}"))
         assert empty.status == 400u16
         let body_empty = std.text.from_utf8_slice(empty.body.view_of()) ?? ""
         assert body_empty.contains("invalid_model")
@@ -696,6 +856,14 @@ test "chat validation and auth answer without a socket" {
         assert exhausted.status == 429u16
         let body_exhausted = std.text.from_utf8_slice(exhausted.body.view_of()) ?? ""
         assert body_exhausted.contains("budget_exhausted")
+        let dup = http.call_exchange(http.TestReq.post("/v1/chat/completions").bearer("rich").body_text("{\"model\":\"a/x\",\"model\":\"a/y\",\"messages\":[]}"))
+        assert dup.status == 400u16
+        let body_dup = std.text.from_utf8_slice(dup.body.view_of()) ?? ""
+        assert body_dup.contains("duplicate_key")
+        let dup_nested = http.call_exchange(http.TestReq.post("/v1/chat/completions").bearer("rich").body_text("{\"model\":\"a/x\",\"messages\":[{\"role\":\"user\",\"role\":\"system\"}]}"))
+        assert dup_nested.status == 400u16
+        let dup_escaped = http.call_exchange(http.TestReq.post("/v1/chat/completions").bearer("rich").body_text("{\"model\":\"a/x\",\"\\u006dodel\":\"a/y\"}"))
+        assert dup_escaped.status == 400u16
         let big = Vec.new<u8>()
         for i in 0..1048577u64 { big.push(120u8) }
         let big_req = http.TestReq.post("/v1/chat/completions").body_bytes(big.view_of())
@@ -756,4 +924,15 @@ test "flight tail is bounded, freed on finish, slot reused" {
         let raw2 = Budget.register_flight(.None)
         assert raw2 == raw
     }
+}
+
+test "duplicate JSON keys detected at any depth, escapes decoded" {
+    assert has_duplicate_json_key("{\"a\":1,\"a\":2}")
+    assert has_duplicate_json_key("{\"a\":{\"b\":1,\"b\":2}}")
+    assert has_duplicate_json_key("{\"a\":[{\"x\":1},{\"y\":1,\"y\":2}]}")
+    assert has_duplicate_json_key("{\"model\":\"a\",\"\\u006dodel\":\"b\"}")
+    assert !has_duplicate_json_key("{\"a\":1,\"b\":{\"a\":2}}")
+    assert !has_duplicate_json_key("{\"a\":\"x,y}z\",\"b\":[1,2,{\"c\":null}]}")
+    assert !has_duplicate_json_key("{oops")
+    assert !has_duplicate_json_key("")
 }
