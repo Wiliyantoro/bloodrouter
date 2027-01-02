@@ -1,0 +1,1 @@
+{"keys":[{"budget_tokens":14,"id":"demo-key"}],"models":["demo/default"],"upstreams":[{"base":"http://127.0.0.1:19099","models":["demo/"],"name":"demo"}]}

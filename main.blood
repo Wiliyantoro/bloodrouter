@@ -425,7 +425,7 @@ priv fn serve(cfg: ServerConfig) -> u8 needs { http.HostLookup, std.sys.Net, std
     let budget_file = std.sys.Env.var("BLOODROUTER_BUDGET_FILE") ?? "bloodrouter-budget.json"
     let initial_used = load_budget_file(budget_file.clone(), cfg.keys.clone())
     let sh = std.sync.Shared.new_mutex<BudgetState>(BudgetState { keys: cfg.keys.clone(), used: initial_used, flights: [], bodies: [], file_path: budget_file.clone() })
-    let fault: str = provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), http.SseHub.None, std.sys.SystemFs, Budget.Memory(move sh), WorkerHandler.Gw(cfg.clone()) } {
+    let fault: str = provide { tls.Disabled, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)), http.SseHub.None, std.sys.SystemFs, Budget.Memory(move sh), WorkerHandler.Gw(cfg.clone()) } {
         scope {
             let workers = fork { pool.run() }
             defer pool.close()
