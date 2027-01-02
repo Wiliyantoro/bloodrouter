@@ -4,7 +4,26 @@ LLM gateway/router server in Blood: OpenAI-compatible chat completions with SSE 
 
 Built and tested against Blood 0.0.30. Blood is early pre-alpha with no backward compatibility before 1.0; re-run `blood check` and `blood test` after upgrading before claiming parity.
 
-## Quickstart (5 minutes, no provider key)
+## Install from release (no compiler needed)
+
+Download the tarball for your platform from
+https://github.com/Wiliyantoro/bloodrouter/releases
+(`bloodrouter-<version>-linux-x86_64.tar.gz` or `-linux-arm64`),
+verify it against `SHA256SUMS.txt` from the same release, then:
+
+```
+sha256sum --check SHA256SUMS.txt
+tar xzf bloodrouter-<version>-linux-x86_64.tar.gz
+cd bloodrouter-<version>-linux-x86_64
+bash scripts/demo.sh
+```
+
+The tarball carries the prebuilt `bloodrouter` binary, the demo
+mock, example configs (`examples/`, including a 9RouterX config and
+a systemd unit), and these docs. No Blood toolchain or clang needed
+to run it; Python 3 and curl are only needed for the demo script.
+
+## Quickstart from source (5 minutes, no provider key)
 
 You need Blood 0.0.30 and clang. Blood is early pre-alpha; use the
 pinned release from https://github.com/anomalyco/blood/releases/tag/v0.0.30

@@ -1,0 +1,107 @@
+name: bloodrouter-release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build linux-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            blood_archive: blood-0.0.30-linux-x86_64.tar.gz
+            blood_sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            blood_archive: blood-0.0.30-linux-arm64.tar.gz
+            blood_sha256: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
+    steps:
+      - name: Check out bloodrouter
+        uses: actions/checkout@v5
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Download Blood 0.0.30 release
+        run: |
+          curl -L --retry 3 -o blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.30/${{ matrix.blood_archive }}"
+
+      - name: Verify Blood release SHA-256
+        run: |
+          echo "${{ matrix.blood_sha256 }}  blood.tar.gz" | sha256sum --check -
+
+      - name: Extract Blood toolchain
+        run: |
+          mkdir -p /tmp/blood-home
+          tar xzf blood.tar.gz -C /tmp/blood-home
+
+      - name: Fetch, check, test, build (scrubbed BLOOD_* env)
+        run: |
+          export PATH="/tmp/blood-home:$PATH"
+          # Scrub BLOOD_* build knobs (BLOOD_CPU reaches clang verbatim,
+          # BLOOD_CC/LIBLLVM select tools) per audit 2 Jan 2027.
+          for v in $(compgen -e BLOOD_); do unset "$v"; done
+          blood pkg fetch
+          blood check
+          blood test
+          blood build
+
+      - name: Package release tarball
+        id: package
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${{ github.ref_name }}"
+          else
+            VERSION="dev-$(git rev-parse --short HEAD)"
+          fi
+          bash scripts/package-release.sh "$VERSION" "linux-${{ matrix.arch }}"
+
+      - name: Upload artifact (dry-run on workflow_dispatch)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodrouter-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          rm -f SHA256SUMS.txt
+          sha256sum bloodrouter-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/* \
+            --repo "${{ github.repository }}" \
+            --title "bloodrouter ${{ github.ref_name }}" \
+            --generate-notes
